@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Low-risk Antigravity CLI (`agy`) automatic account relay hook.
+"""Low-risk Antigravity CLI (`agy`) automatic account relay hook (hardened v2).
 
 Register in ~/.gemini/config/hooks.json under SessionStart, PreInvocation, and Stop.
-- Zero periodic polling (reads local low-frequency randomized cache only).
-- Stop hook: triggers on genuine 429 / quota / rate-limit errors, marks current group
-  depleted, waits a 4-8s random buffer, switches default file token to fullest backup,
-  launches a new terminal tab resuming the exact conversation, and rolls back on failure.
-- PreInvocation hook: cache-only; preempts only if fresh (<30 min) cache shows <= 2% left.
-- Never triggers for `-p`/`--print`, `acp`, swarm workers, or isolated `agy1..N` profiles.
+- Subagent guard: inspects ~/.gemini/antigravity-cli/conversation_summaries.db (read-only)
+  and skips any child/subagent conversation so fan-out subagents never trigger popup storms.
+- Serialized reservation (`relay.lock`): checks per-conv cooldown (5m), machine-wide popup
+  cooldown (60s), and global account+group exhaustion (45m), then atomically reserves the
+  relay slot BEFORE sleeping or launching any terminal window (zero TOCTOU races).
+- No cache zombie revival: marking an account depleted updates `5h.reset` to a future
+  timestamp (`now + 45m`) so stale past reset timestamps never resurrect a depleted account.
+- Zero periodic polling: reads local low-frequency randomized cache only.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import random
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -34,12 +37,13 @@ SOFT_PREEMPT_REMAINING_MAX = 2.0
 FRESH_CACHE_MAX_AGE_SECONDS = 30 * 60
 BACKUP_MIN_REMAINING = 10.0
 COOLDOWN_SECONDS = 300
-EXHAUSTED_WINDOW_SECONDS = 4 * 3600
+GLOBAL_HANDOFF_COOLDOWN_SECONDS = 60
+GLOBAL_EXHAUSTED_SECONDS = 45 * 60
+CONV_EXHAUSTED_SECONDS = 4 * 3600
 HUMAN_BUFFER_MIN = 4.0
 HUMAN_BUFFER_MAX = 8.0
 LAUNCH_VERIFY_DELAY = 1.5
 LAUNCH_VERIFY_RETRIES = 4
-SKIP_PERMS_FLAG = "--dangerously-skip-permissions"
 
 QUOTA_ERROR_RE = re.compile(
     r"(429|resource_exhausted|quota|rate[\s_-]*limit|limit[\s_-]*exceeded|too many requests|capacity|额度|配额|限流)",
@@ -49,6 +53,14 @@ QUOTA_ERROR_RE = re.compile(
 
 def _relay_state_path() -> Path:
     return core.state_dir() / "relay-state.json"
+
+
+def _relay_lock_path() -> Path:
+    return core.state_dir() / "relay.lock"
+
+
+def _summary_db_path() -> Path:
+    return core.default_cli_dir() / "conversation_summaries.db"
 
 
 def _log_path() -> Path:
@@ -98,10 +110,43 @@ def _model_group(model_name: str | None) -> str:
     return "gemini"
 
 
-def _is_interactive_cli_session(payload: dict) -> bool:
+def _is_subagent_conversation(conv_id: str, payload: dict) -> bool:
+    if payload.get("parentConversationId") or payload.get("spawnerConversationId") or payload.get("isSubagent"):
+        return True
+    nesting = payload.get("nestingDepth")
+    if isinstance(nesting, int) and nesting > 0:
+        return True
+    if not conv_id:
+        return False
+    db = _summary_db_path()
+    if not db.is_file():
+        return False
+    try:
+        con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = con.execute(
+                "SELECT parent_conversation_id, nesting_depth, non_top_level, spawner_conversation_id "
+                "FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if row is not None:
+                parent_id, depth, non_top, spawner_id = row
+                if bool(non_top) or (isinstance(depth, int) and depth > 0) or bool(parent_id) or bool(spawner_id):
+                    return True
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return False
+
+
+def _is_interactive_cli_session(payload: dict, conv_id: str) -> bool:
     if os.environ.get("AGY_QUOTA_GUARD_DISABLE") == "1":
         return False
     if os.environ.get("AGY_PROFILE_SLOT"):
+        return False
+    if _is_subagent_conversation(conv_id, payload):
+        _log(f"SUBAGENT SKIP conv={conv_id}")
         return False
     if os.environ.get("AGY_QUOTA_GUARD_FORCE_INTERACTIVE") == "1":
         return True
@@ -115,57 +160,74 @@ def _is_interactive_cli_session(payload: dict) -> bool:
 
 def _load_relay_state() -> dict:
     data = _read_json(_relay_state_path(), {})
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("_global"), dict):
+        data["_global"] = {}
+    return data
 
 
 def _save_relay_state(data: dict) -> None:
     now = time.time()
-    cleaned = {
-        cid: entry for cid, entry in data.items()
-        if isinstance(entry, dict) and (now - float(entry.get("ts", 0))) < 86400
+    g = data.get("_global") if isinstance(data.get("_global"), dict) else {}
+    g_ex = {
+        k: v for k, v in (g.get("exhausted") or {}).items()
+        if isinstance(v, (int, float)) and float(v) > now
     }
+    cleaned: dict = {
+        "_global": {
+            "last_handoff_ts": float(g.get("last_handoff_ts") or 0.0),
+            "exhausted": g_ex,
+        }
+    }
+    for cid, entry in data.items():
+        if cid == "_global":
+            continue
+        if isinstance(entry, dict) and (now - float(entry.get("ts", 0))) < 86400:
+            cleaned[cid] = entry
     _write_json(_relay_state_path(), cleaned)
 
 
-def _conv_exhausted(state: dict, conv_id: str) -> set[str]:
-    entry = state.get(conv_id)
-    if not isinstance(entry, dict):
-        return set()
-    now = time.time()
+def _global_exhausted(state: dict, group: str, now: float) -> set[str]:
+    g = state.get("_global") or {}
+    suffix = f":{group}"
     return {
-        str(alias)
-        for alias, ts in (entry.get("exhausted") or {}).items()
-        if isinstance(ts, (int, float)) and (now - float(ts)) < EXHAUSTED_WINDOW_SECONDS
+        str(k)[:-len(suffix)]
+        for k, until_ts in (g.get("exhausted") or {}).items()
+        if isinstance(until_ts, (int, float)) and float(until_ts) > now and str(k).endswith(suffix)
     }
 
 
-def _in_cooldown(state: dict, conv_id: str) -> bool:
+def _conv_exhausted(state: dict, conv_id: str, now: float) -> set[str]:
+    entry = state.get(conv_id)
+    if not isinstance(entry, dict):
+        return set()
+    return {
+        str(alias)
+        for alias, ts in (entry.get("exhausted") or {}).items()
+        if isinstance(ts, (int, float)) and (now - float(ts)) < CONV_EXHAUSTED_SECONDS
+    }
+
+
+def _in_conv_cooldown(state: dict, conv_id: str, now: float) -> bool:
     entry = state.get(conv_id)
     if not isinstance(entry, dict):
         return False
-    return (time.time() - float(entry.get("last_handoff_ts", 0))) < COOLDOWN_SECONDS
+    return (now - float(entry.get("last_handoff_ts", 0))) < COOLDOWN_SECONDS
 
 
-def _record_handoff(state: dict, conv_id: str, old_alias: str, new_alias: str, *, dry_run: bool) -> None:
-    if dry_run or not conv_id:
-        return
-    now = time.time()
-    entry = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
-    exhausted = dict(entry.get("exhausted") or {})
-    if old_alias:
-        exhausted[old_alias] = now
-    entry["exhausted"] = exhausted
-    entry["last_handoff_ts"] = now
-    entry["switched_to"] = new_alias
-    entry["ts"] = now
-    state[conv_id] = entry
-    _save_relay_state(state)
+def _in_global_cooldown(state: dict, now: float) -> bool:
+    g = state.get("_global") or {}
+    return (now - float(g.get("last_handoff_ts", 0))) < GLOBAL_HANDOFF_COOLDOWN_SECONDS
 
 
-def _mark_group_depleted(alias: str, group: str) -> None:
+def _mark_group_depleted(alias: str, group: str, now: float) -> None:
     if not alias:
         return
     try:
+        future_reset_iso = dt.datetime.fromtimestamp(
+            now + GLOBAL_EXHAUSTED_SECONDS, dt.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw = core.load_cache()
         entries = core._normalized_entries(raw)
         entry = entries.get(alias)
@@ -173,9 +235,12 @@ def _mark_group_depleted(alias: str, group: str) -> None:
         grp = dict(usage.get(group) or {})
         w5 = dict(grp.get("5h") or {})
         w5["remaining"] = 0.0
+        existing_reset = core.parse_iso_ts(w5.get("reset"))
+        if existing_reset is None or existing_reset <= now + 60:
+            w5["reset"] = future_reset_iso
         grp["5h"] = w5
         usage[group] = grp
-        core.update_cache({alias: usage}, fetch_started_at=time.time())
+        core.update_cache({alias: usage}, fetch_started_at=now)
     except Exception:
         pass
 
@@ -331,6 +396,77 @@ def _resolve_active_alias(accounts: list[dict]) -> str | None:
     return active["alias"] if active else None
 
 
+def _reserve_handoff(
+    accounts: list[dict],
+    conv_id: str,
+    current_alias: str,
+    group: str,
+    *,
+    mark_current_depleted: bool,
+    allow_live_if_empty: bool,
+    dry_run: bool,
+) -> tuple[str, dict | None, float | None]:
+    with core.file_lock(_relay_lock_path(), timeout=10.0):
+        now = time.time()
+        state = _load_relay_state()
+
+        if mark_current_depleted and not dry_run:
+            _mark_group_depleted(current_alias, group, now)
+            g = state.setdefault("_global", {})
+            g_ex = dict(g.get("exhausted") or {})
+            g_ex[f"{current_alias}:{group}"] = now + GLOBAL_EXHAUSTED_SECONDS
+            g["exhausted"] = g_ex
+            _save_relay_state(state)
+
+        if _in_conv_cooldown(state, conv_id, now):
+            return "cooldown", None, None
+        if _in_global_cooldown(state, now):
+            return "global_cooldown", None, None
+
+        exclude = (
+            _conv_exhausted(state, conv_id, now)
+            | _global_exhausted(state, group, now)
+            | {current_alias}
+        )
+        backup, backup_rem = _pick_backup(accounts, exclude, group, allow_live_if_empty=allow_live_if_empty)
+        if not backup:
+            return "all_exhausted", None, None
+
+        if not dry_run:
+            g = state.setdefault("_global", {})
+            g["last_handoff_ts"] = now
+            g_ex = dict(g.get("exhausted") or {})
+            g_ex[f"{current_alias}:{group}"] = now + GLOBAL_EXHAUSTED_SECONDS
+            g["exhausted"] = g_ex
+
+            entry = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
+            exhausted = dict(entry.get("exhausted") or {})
+            exhausted[current_alias] = now
+            entry["exhausted"] = exhausted
+            entry["last_handoff_ts"] = now
+            entry["switched_to"] = backup["alias"]
+            entry["ts"] = now
+            state[conv_id] = entry
+            _save_relay_state(state)
+
+        return "ok", backup, backup_rem
+
+
+def _release_cooldown_on_failure(conv_id: str) -> None:
+    try:
+        with core.file_lock(_relay_lock_path(), timeout=5.0):
+            state = _load_relay_state()
+            g = state.get("_global")
+            if isinstance(g, dict):
+                g["last_handoff_ts"] = 0.0
+            entry = state.get(conv_id)
+            if isinstance(entry, dict):
+                entry["last_handoff_ts"] = 0.0
+            _save_relay_state(state)
+    except Exception:
+        pass
+
+
 def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
     if os.environ.get("AGY_QUOTA_GUARD_DISABLE") == "1" or os.environ.get("AGY_PROFILE_SLOT"):
         return {}
@@ -349,7 +485,7 @@ def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
         return {}
 
     current_alias = _resolve_active_alias(accounts)
-    if not current_alias:
+    if not current_alias or not conv_id:
         return {}
 
     if event == "PreInvocation":
@@ -358,16 +494,16 @@ def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
         cur_rem = core.group_min_remaining(usage_map.get(current_alias), group)
         if cur_rem is None or age is None or age > FRESH_CACHE_MAX_AGE_SECONDS:
             return {}
-        if cur_rem > SOFT_PREEMPT_REMAINING_MAX or not _is_interactive_cli_session(payload):
+        if cur_rem > SOFT_PREEMPT_REMAINING_MAX or not _is_interactive_cli_session(payload, conv_id):
             return {}
 
-        state = _load_relay_state()
-        if not conv_id or _in_cooldown(state, conv_id):
+        status, backup, backup_rem = _reserve_handoff(
+            accounts, conv_id, current_alias, group,
+            mark_current_depleted=False, allow_live_if_empty=False, dry_run=dry_run,
+        )
+        if status in ("cooldown", "global_cooldown"):
             return {}
-
-        exclude = _conv_exhausted(state, conv_id) | {current_alias}
-        backup, backup_rem = _pick_backup(accounts, exclude, group, allow_live_if_empty=False)
-        if not backup:
+        if status == "all_exhausted" or not backup:
             warn = (
                 f"All configured AGY accounts are near/at limit for `{group}` "
                 f"(current `{current_alias}` remaining: {cur_rem:g}%). Switch model group or channel."
@@ -379,8 +515,9 @@ def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
             f"{current_alias} {group} remaining {cur_rem:g}%", dry_run=dry_run,
         )
         if not ok:
+            if not dry_run:
+                _release_cooldown_on_failure(conv_id)
             return {}
-        _record_handoff(state, conv_id, current_alias, backup["alias"], dry_run=dry_run)
         rem_txt = "unknown" if backup_rem is None else f"~{backup_rem:g}%"
         notice = (
             f"Auto-relayed session: `{current_alias}` ({group} {cur_rem:g}% left) -> "
@@ -399,19 +536,14 @@ def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
         err_text = str(payload.get("error") or "")
         if term_reason != "ERROR" or not QUOTA_ERROR_RE.search(err_text):
             return {}
-        if not _is_interactive_cli_session(payload) or not conv_id:
+        if not _is_interactive_cli_session(payload, conv_id):
             return {}
 
-        state = _load_relay_state()
-        if _in_cooldown(state, conv_id):
-            return {}
-
-        if not dry_run:
-            _mark_group_depleted(current_alias, group)
-
-        exclude = _conv_exhausted(state, conv_id) | {current_alias}
-        backup, backup_rem = _pick_backup(accounts, exclude, group, allow_live_if_empty=not dry_run)
-        if not backup:
+        status, backup, backup_rem = _reserve_handoff(
+            accounts, conv_id, current_alias, group,
+            mark_current_depleted=True, allow_live_if_empty=not dry_run, dry_run=dry_run,
+        )
+        if status in ("cooldown", "global_cooldown", "all_exhausted") or not backup:
             return {}
 
         ok, cmd = _switch_and_launch(
@@ -419,8 +551,9 @@ def handle_payload(payload: dict, *, dry_run: bool = False) -> dict:
             f"{current_alias} hit 429/quota limit", dry_run=dry_run,
         )
         if not ok:
+            if not dry_run:
+                _release_cooldown_on_failure(conv_id)
             return {}
-        _record_handoff(state, conv_id, current_alias, backup["alias"], dry_run=dry_run)
         if dry_run:
             return {"_dry_launch_cmd": cmd, "switched_to": backup["alias"], "backup_remaining": backup_rem}
         return {}

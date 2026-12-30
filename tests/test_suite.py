@@ -182,6 +182,109 @@ class IsolatedRelayTests(unittest.TestCase):
         }, dry_run=True)
         self.assertEqual(res_iso, {})
 
+    def test_subagent_blocked_by_summary_db(self) -> None:
+        import sqlite3
+        db_path = core.default_cli_dir() / "conversation_summaries.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path))
+        con.execute(
+            "CREATE TABLE conversation_summaries ("
+            "conversation_id TEXT, parent_conversation_id TEXT, "
+            "nesting_depth INTEGER, non_top_level INTEGER, spawner_conversation_id TEXT)"
+        )
+        con.execute("INSERT INTO conversation_summaries VALUES ('parent-1', '', 0, 0, '')")
+        con.execute("INSERT INTO conversation_summaries VALUES ('child-1', 'parent-1', 1, 1, 'parent-1')")
+        con.commit()
+        con.close()
+
+        accounts = core.discover_accounts()
+        core.activate_account(accounts[0], accounts)
+        os.environ["AGY_ACTIVE_ALIAS"] = "alpha"
+        core.update_cache({
+            "alpha": {"gemini": {"5h": {"remaining": 50.0}}, "3p": {}},
+            "beta": {"gemini": {"5h": {"remaining": 100.0}}, "3p": {}},
+        })
+
+        # Subagent hitting 429 MUST be skipped silently.
+        res_child = guard.handle_payload({
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": "429 RESOURCE_EXHAUSTED",
+            "conversationId": "child-1",
+            "cwd": str(self.home),
+            "modelName": "Gemini Neon (High)",
+        }, dry_run=True)
+        self.assertEqual(res_child, {})
+
+        # Top-level parent hitting 429 still relays cleanly.
+        res_parent = guard.handle_payload({
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": "429 RESOURCE_EXHAUSTED",
+            "conversationId": "parent-1",
+            "cwd": str(self.home),
+            "modelName": "Gemini Neon (High)",
+        }, dry_run=True)
+        self.assertEqual(res_parent.get("switched_to"), "beta")
+
+    def test_stale_reset_never_resurrects_depleted_account(self) -> None:
+        import time as _time
+        accounts = core.discover_accounts()
+        core.update_cache({
+            "alpha": {"gemini": {"5h": {"remaining": 40.0, "reset": "2020-01-01T00:00:00Z"}}, "3p": {}},
+            "beta": {"gemini": {"5h": {"remaining": 100.0}}, "3p": {}},
+        })
+        guard._mark_group_depleted("alpha", "gemini", _time.time())
+        usage_map, _ = core.cache_snapshot(accounts)
+        self.assertEqual(core.group_min_remaining(usage_map.get("alpha"), "gemini"), 0.0)
+
+    def test_global_exhaustion_and_popup_rate_limit(self) -> None:
+        accounts = core.discover_accounts()
+        core.activate_account(accounts[0], accounts)
+        core.update_cache({
+            "alpha": {"gemini": {"5h": {"remaining": 80.0}}, "3p": {}},
+            "beta": {"gemini": {"5h": {"remaining": 90.0}}, "3p": {}},
+            "gamma": {"gemini": {"5h": {"remaining": 70.0}}, "3p": {}},
+        })
+        # First real reservation marks alpha globally exhausted and sets global cooldown.
+        st1, b1, _ = guard._reserve_handoff(
+            accounts, "conv-a", "alpha", "gemini",
+            mark_current_depleted=True, allow_live_if_empty=False, dry_run=False,
+        )
+        self.assertEqual(st1, "ok")
+        self.assertEqual(b1["alias"], "beta")
+
+        # Second conversation seconds later is throttled by global 60s popup rate limit.
+        st2, b2, _ = guard._reserve_handoff(
+            accounts, "conv-b", "beta", "gemini",
+            mark_current_depleted=True, allow_live_if_empty=False, dry_run=False,
+        )
+        self.assertEqual(st2, "global_cooldown")
+        self.assertIsNone(b2)
+
+        # Even after global cooldown clears, neither alpha nor beta (globally exhausted) is picked; only gamma.
+        state = guard._load_relay_state()
+        state["_global"]["last_handoff_ts"] = 0.0
+        guard._save_relay_state(state)
+
+        st3, b3, _ = guard._reserve_handoff(
+            accounts, "conv-c", "beta", "gemini",
+            mark_current_depleted=False, allow_live_if_empty=False, dry_run=False,
+        )
+        self.assertEqual(st3, "ok")
+        self.assertEqual(b3["alias"], "gamma")
+
+        # Once gamma also exhausts, all 3 are blocked -> all_exhausted (no ping-pong!).
+        state = guard._load_relay_state()
+        state["_global"]["last_handoff_ts"] = 0.0
+        guard._save_relay_state(state)
+        st4, b4, _ = guard._reserve_handoff(
+            accounts, "conv-d", "gamma", "gemini",
+            mark_current_depleted=True, allow_live_if_empty=False, dry_run=False,
+        )
+        self.assertEqual(st4, "all_exhausted")
+        self.assertIsNone(b4)
+
     def test_installer_and_uninstaller_preserve_unrelated_hooks(self) -> None:
         hooks_path = self.home / ".gemini" / "config" / "hooks.json"
         hooks_path.parent.mkdir(parents=True, exist_ok=True)
